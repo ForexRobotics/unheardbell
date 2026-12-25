@@ -1,0 +1,28 @@
+[Unit]
+Description=restic rest-server (append-only, Tailscale only)
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+# データ置き場（NAS）がマウントされてから起動する
+RequiresMountsFor=@DATA_DIR@
+
+[Service]
+Type=simple
+User=restic
+Group=restic
+# NAS が付いていない（目印ファイルが見えない）ときは起動しない
+ExecStartPre=/usr/bin/test -f @DATA_DIR@/.unheardbell-store
+ExecStart=/usr/local/bin/rest-server --path @DATA_DIR@ --listen @LISTEN@ --append-only --private-repos --htpasswd-file /etc/rest-server/.htpasswd
+# 起動直後は Tailscale の IP や NAS がまだ無いことがあるので再試行する
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=@DATA_DIR@
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

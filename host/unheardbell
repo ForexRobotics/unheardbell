@@ -1,0 +1,665 @@
+#!/usr/bin/env bash
+# unheardbell — 製品ごとのバックアップと即時復旧（アンハードベル）
+#
+#   unheardbell run [製品...]                   バックアップ（省略時は全製品）
+#   unheardbell status [--max-age 時間]          状態を JSON で表示（古い・失敗中なら終了コード 2）
+#   unheardbell list <製品> [--json]             スナップショット一覧
+#   unheardbell restore <製品> [ID] [--json]     ステージングに展開して、本番との差分（plan）を表示するだけ
+#   unheardbell restore <製品> <ID> --apply --expect <plan>
+#                                             plan が一致したときだけ本番に戻す（直前に pre-restore を取る）
+#   unheardbell verify                           リポジトリ検査＋最新ダンプの復元テスト
+#   unheardbell products                         登録されている製品の一覧
+#   unheardbell ssh-gate --role <read|operate>   kevward の ssh-gate から backup.* を受ける（標準入力に 1 行の JSON）
+#
+# 製品の定義は /etc/unheardbell/products.d/<製品>.conf（root の持ち物で、ほかの人が書けないこと）。
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Forex Robotics Co., Ltd.
+set -Eeuo pipefail
+umask 077
+
+UNHEARDBELL_VERSION=0.2.1
+GATE_PROTOCOL=1
+CONF_DIR=${UNHEARDBELL_CONF_DIR:-/etc/unheardbell}
+STATE_DIR=${UNHEARDBELL_STATE_DIR:-/var/lib/unheardbell}
+LOCK_FILE=${UNHEARDBELL_LOCK:-/run/unheardbell.lock}
+HOST_ID=${UNHEARDBELL_HOST:-$(hostname -s)}
+export RESTIC_CACHE_DIR=${RESTIC_CACHE_DIR:-/var/cache/unheardbell}
+RESTIC_BIN=${RESTIC_BIN:-restic}
+SELF=$(readlink -f "$0")
+
+log() { printf '%s [unheardbell] %s\n' "$(date '+%F %T')" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+now_iso() { date --iso-8601=seconds; }
+
+# ---------------------------------------------------------------- 設定・ロック
+# root で読み込む（bash として実行する）ファイルは、読む前に毎回確かめる：
+# ファイルとその上のディレクトリが root の持ち物で、group / other が書き込めないこと
+assert_root_only() {
+  local f=$1 d
+  [[ -e $f ]] || die "$f がありません"
+  for d in "$f" "$(dirname "$f")" "$CONF_DIR"; do
+    [[ ! -L $d ]] || die "$d がシンボリックリンクです。読み込みを中止しました"
+    [[ $(stat -c %u "$d") == 0 ]] || die "$d が root の持ち物ではありません。読み込みを中止しました"
+    (( (0$(stat -c %a "$d") & 022) == 0 )) || die "$d に root 以外が書き込めます（chmod go-w）。読み込みを中止しました"
+  done
+}
+
+load_config() {
+  [[ -r $CONF_DIR/unheardbell.env ]] || die "$CONF_DIR/unheardbell.env がありません（install-host.sh を実行してください）"
+  assert_root_only "$CONF_DIR/unheardbell.env"
+  set -a
+  # shellcheck disable=SC1091
+  . "$CONF_DIR/unheardbell.env"
+  set +a
+  : "${RESTIC_REPOSITORY:?RESTIC_REPOSITORY が未設定です}"
+  # スナップショットに記録するホスト名。サーバを作り直してもホスト名が変わらないよう設定で固定する
+  HOST_ID=${UNHEARDBELL_HOST:-$HOST_ID}
+  export RESTIC_PASSWORD_FILE=${RESTIC_PASSWORD_FILE:-$CONF_DIR/restic.pass}
+  [[ -r $RESTIC_PASSWORD_FILE ]] || die "$RESTIC_PASSWORD_FILE が読めません"
+  # status は read ロール（root 以外）からも読むので 0755。ほかは root だけ
+  install -d -m 0755 "$STATE_DIR" "$STATE_DIR/status"
+  install -d -m 0700 "$STATE_DIR"/{log,dump,restore,jobs} "$RESTIC_CACHE_DIR"
+}
+
+take_lock() {
+  exec 9>"$LOCK_FILE"
+  # ジョブとして動くときは、先に動いているものが終わるのを待つ（UNHEARDBELL_LOCK_WAIT 秒まで）
+  if [[ -n ${UNHEARDBELL_LOCK_WAIT:-} ]]; then
+    flock -w "$UNHEARDBELL_LOCK_WAIT" 9 || die "別の unheardbell が ${UNHEARDBELL_LOCK_WAIT} 秒たっても終わりません"
+  else
+    flock -n 9 || die "別の unheardbell が実行中です"
+  fi
+}
+
+restic_() { nice -n 10 ionice -c3 "$RESTIC_BIN" "$@"; }
+
+# ---------------------------------------------------------------- 通知
+notify() {
+  local level=$1 msg=$2
+  [[ -n ${DISCORD_WEBHOOK_URL:-} ]] || return 0
+  if [[ $level == ok && ${NOTIFY_SUCCESS:-0} != 1 ]]; then return 0; fi
+  local icon='✅'; [[ $level == fail ]] && icon='🚨'; [[ $level == warn ]] && icon='⚠️'
+  local body
+  body=$(jq -n --arg c "$icon [unheardbell@$HOST_ID] $msg" '{content: $c}')
+  curl -fsS -m 15 -H 'Content-Type: application/json' -d "$body" "$DISCORD_WEBHOOK_URL" >/dev/null \
+    || log "Discord 通知に失敗しました"
+}
+
+# ---------------------------------------------------------------- 製品マニフェスト
+list_products() {
+  local f
+  for f in "$CONF_DIR"/products.d/*.conf; do
+    [[ -e $f ]] || continue
+    basename "$f" .conf
+  done
+}
+
+# サブシェル内で呼ぶこと（製品ごとに変数・関数を分離する）
+load_product() {
+  local name=$1 f=$CONF_DIR/products.d/$1.conf
+  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "製品名が不正です: $name"
+  [[ -r $f ]] || die "製品 $name のマニフェストがありません: $f"
+  assert_root_only "$f"
+  PRODUCT=$name
+  BACKUP_PATHS=()
+  EXCLUDES=()
+  # shellcheck disable=SC2034  # マニフェスト側で使う
+  APP_DIR=''
+  pre_backup() { :; }
+  restore_apply() { die "$PRODUCT には自動適用の手順がありません。ステージングから必要なものを手で戻してください"; }
+  post_restore_check() { :; }
+  # shellcheck disable=SC1090
+  . "$f"
+  [[ ${PRODUCT} == "$name" ]] || die "$f の PRODUCT がファイル名と一致しません"
+  DUMP_DIR=$STATE_DIR/dump/$PRODUCT
+}
+
+exclude_args() {
+  local e
+  for e in "${EXCLUDES[@]}"; do printf -- '--exclude\0%s\0' "$e"; done
+}
+
+# 絶対パスの EXCLUDES を、base からの rsync 用パターンに変換
+rsync_excludes_for() {
+  local base=$1 e
+  for e in "${EXCLUDES[@]}"; do
+    if [[ $e == "$base"/* ]]; then printf -- '--exclude=/%s\0' "${e#"$base"/}"; fi
+  done
+}
+
+# ---------------------------------------------------------------- .env / DB ヘルパー（Laravel 用）
+env_get() { # env_get <.envファイル> <キー>
+  awk -v k="$2" '
+    { line=$0; sub(/^[ \t]*export[ \t]+/, "", line) }
+    index(line, k"=")==1 {
+      v=substr(line, length(k)+2); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+      if (v ~ /^".*"$/) {             # ダブルクォート: \" と \\ を戻す（phpdotenv と同じ）
+        v=substr(v, 2, length(v)-2); out=""
+        for (i=1; i<=length(v); i++) {
+          c=substr(v,i,1)
+          if (c=="\\" && i<length(v) && index("\"\\", substr(v,i+1,1))) { i++; c=substr(v,i,1) }
+          out=out c
+        }
+        v=out
+      } else if (v ~ /^\047.*\047$/) { # シングルクォート: そのまま
+        v=substr(v, 2, length(v)-2)
+      } else {                          # クォートなし: " #" 以降はコメント
+        sub(/[ \t]+#.*$/, "", v)
+      }
+      print v; exit
+    }' "$1"
+}
+
+_mysql_cnf() { # 一時的な defaults-extra-file を作ってパスを返す（パスワードをコマンドラインに出さない）
+  local envf=$1 cnf pw
+  cnf=$(mktemp "$STATE_DIR/.my.XXXXXX")
+  pw=$(env_get "$envf" DB_PASSWORD); pw=${pw//\\/\\\\}; pw=${pw//\"/\\\"}
+  {
+    echo '[client]'
+    echo "user=\"$(env_get "$envf" DB_USERNAME)\""
+    echo "password=\"$pw\""
+    local h; h=$(env_get "$envf" DB_HOST); if [[ -n $h ]]; then echo "host=$h"; fi
+    local p; p=$(env_get "$envf" DB_PORT); if [[ -n $p ]]; then echo "port=$p"; fi
+    local s; s=$(env_get "$envf" DB_SOCKET); if [[ -n $s ]]; then echo "socket=$s"; fi
+  } >"$cnf"
+  echo "$cnf"
+}
+
+_sqlite_path() {
+  local envf=$1 app; app=$(dirname "$envf")
+  local p; p=$(env_get "$envf" DB_DATABASE)
+  [[ -z $p ]] && p=database/database.sqlite
+  [[ $p == /* ]] || p=$app/$p
+  echo "$p"
+}
+
+frb_laravel_db_dump() { # <.env> <出力先>
+  local envf=$1 out=$2 conn db
+  conn=$(env_get "$envf" DB_CONNECTION); conn=${conn:-mysql}
+  db=$(env_get "$envf" DB_DATABASE)
+  mkdir -p "$out"; echo "$conn" >"$out/db.type"
+  case $conn in
+    mysql|mariadb)
+      local cnf; cnf=$(_mysql_cnf "$envf")
+      # --single-transaction で InnoDB を止めずに整合性のあるダンプを取る
+      if ! mysqldump --defaults-extra-file="$cnf" --single-transaction --quick --no-tablespaces \
+           --triggers --hex-blob --default-character-set=utf8mb4 "$db" | gzip -6 >"$out/db.sql.gz"; then
+        rm -f "$cnf"; die "mysqldump に失敗しました（$db）"
+      fi
+      rm -f "$cnf"
+      zcat "$out/db.sql.gz" | tail -n 1 | grep -q 'Dump completed' || die "ダンプが途中で切れています"
+      ;;
+    pgsql)
+      local pass; pass=$(mktemp "$STATE_DIR/.pgpass.XXXXXX")
+      printf '*:*:*:*:%s\n' "$(env_get "$envf" DB_PASSWORD | sed 's/[\\:]/\\&/g')" >"$pass"
+      PGPASSFILE=$pass pg_dump -Fc -h "$(env_get "$envf" DB_HOST)" -p "$(env_get "$envf" DB_PORT)" \
+        -U "$(env_get "$envf" DB_USERNAME)" -f "$out/db.pgdump" "$db" || { rm -f "$pass"; die "pg_dump に失敗しました"; }
+      rm -f "$pass"
+      ;;
+    sqlite)
+      sqlite3 "$(_sqlite_path "$envf")" ".backup '$out/db.sqlite'" || die "sqlite のバックアップに失敗しました"
+      ;;
+    *) die "未対応の DB_CONNECTION: $conn" ;;
+  esac
+  log "DB ダンプ完了（$conn）: $(du -sh "$out" | cut -f1)"
+}
+
+frb_laravel_db_restore() { # <.env> <ダンプのあるディレクトリ>
+  local envf=$1 dir=$2 conn db
+  conn=$(cat "$dir/db.type"); db=$(env_get "$envf" DB_DATABASE)
+  case $conn in
+    mysql|mariadb)
+      local cnf; cnf=$(_mysql_cnf "$envf")
+      if ! zcat "$dir/db.sql.gz" | mysql --defaults-extra-file="$cnf" "$db"; then
+        rm -f "$cnf"; die "DB の取り込みに失敗しました"
+      fi
+      rm -f "$cnf" ;;
+    pgsql)
+      local pass; pass=$(mktemp "$STATE_DIR/.pgpass.XXXXXX")
+      printf '*:*:*:*:%s\n' "$(env_get "$envf" DB_PASSWORD | sed 's/[\\:]/\\&/g')" >"$pass"
+      PGPASSFILE=$pass pg_restore --clean --if-exists --no-owner -h "$(env_get "$envf" DB_HOST)" \
+        -p "$(env_get "$envf" DB_PORT)" -U "$(env_get "$envf" DB_USERNAME)" -d "$db" "$dir/db.pgdump" \
+        || { rm -f "$pass"; die "pg_restore に失敗しました"; }
+      rm -f "$pass" ;;
+    sqlite)
+      local p; p=$(_sqlite_path "$envf")
+      install -o "$(stat -c %U "$(dirname "$p")")" -g "$(stat -c %G "$(dirname "$p")")" -m 0664 "$dir/db.sqlite" "$p" ;;
+  esac
+  log "DB を復元しました（$conn）"
+}
+
+frb_artisan() { # <APP_DIR> <引数...>  … アプリのファイル所有者として実行
+  local app=$1; shift
+  runuser -u "$(stat -c %U "$app")" -- "${PHP_BIN:-php}" "$app/artisan" "$@"
+}
+
+# ---------------------------------------------------------------- 状態ファイル
+write_status() { # <製品> <jq フィルタ> [jq 引数...]
+  local p=$1 filter=$2; shift 2
+  local f=$STATE_DIR/status/$p.json cur='{}'
+  [[ -s $f ]] && cur=$(cat "$f")
+  jq --arg product "$p" --arg host "$HOST_ID" "$@" \
+     ". + {product: \$product, host: \$host} | $filter" <<<"$cur" >"$f.tmp"
+  chmod 0644 "$f.tmp"; mv "$f.tmp" "$f"
+}
+
+# スナップショット一覧の写し（read ロールはリポジトリの鍵を持たないので、これを返す）
+write_snapshot_cache() {
+  local p=$1 f=$STATE_DIR/status/$1.snapshots.json
+  restic_ snapshots --json --host "$HOST_ID" --tag "product=$p" 2>/dev/null \
+    | jq -c --arg p "$p" '{schema_version: 1, product: $p, updated_at: (now|todate),
+        snapshots: (sort_by(.time) | reverse | .[0:200] | map({id, short_id, time,
+          tags: ((.tags // []) | map(select(startswith("product=") | not))),
+          size: (.summary.total_bytes_processed // null)}))}' >"$f.tmp" \
+    && chmod 0644 "$f.tmp" && mv "$f.tmp" "$f" || rm -f "$f.tmp"
+}
+
+# ---------------------------------------------------------------- バックアップ
+backup_product() { # サブシェル内で実行される
+  local name=$1 extra_tag=${2:-}
+  load_product "$name"
+  rm -rf "$DUMP_DIR"; mkdir -p "$DUMP_DIR"
+  pre_backup
+  local -a args=(backup --json --host "$HOST_ID" --tag "product=$PRODUCT")
+  [[ -n $extra_tag ]] && args+=(--tag "$extra_tag")
+  local -a ex=(); mapfile -d '' ex < <(exclude_args)
+  local out; out=$(mktemp "$STATE_DIR/.out.XXXXXX")
+  local rc=0
+  restic_ "${args[@]}" "${ex[@]}" "${BACKUP_PATHS[@]}" "$DUMP_DIR" >"$out" || rc=$?
+  # 終了コード 3 = 一部ファイルが読めなかったがスナップショットは作成済み
+  if [[ $rc -ne 0 && $rc -ne 3 ]]; then
+    grep -v '"message_type":"status"' "$out" | tail -n 5 >&2 || true
+    rm -f "$out"; die "restic backup が失敗しました（終了コード $rc）"
+  fi
+  local summary; summary=$(jq -c 'select(.message_type=="summary")' "$out" | tail -n 1)
+  rm -f "$out"
+  [[ -n $summary ]] || die "restic の結果が読み取れません"
+  write_status "$PRODUCT" '.last_backup = {at: $at, at_epoch: $ep, result: $res, snapshot_id: $s.snapshot_id,
+      files_new: $s.files_new, files_changed: $s.files_changed,
+      data_added: $s.data_added, total_bytes: $s.total_bytes_processed, tag: $tag, error: null}' \
+    --arg at "$(now_iso)" --argjson ep "$(date +%s)" --arg res "$([[ $rc -eq 3 ]] && echo partial || echo ok)" \
+    --argjson s "$summary" --arg tag "$extra_tag"
+  rm -rf "$DUMP_DIR"
+  write_snapshot_cache "$PRODUCT"
+  log "$PRODUCT: スナップショット $(jq -r '.snapshot_id[0:8]' <<<"$summary") を作成（追加 $(numfmt --to=iec "$(jq -r .data_added <<<"$summary")")）"
+  [[ $rc -eq 3 ]] && log "$PRODUCT: 読めなかったファイルがあります（partial）"
+  return 0
+}
+
+run_backup_logged() { # <製品> [追加タグ]  … 失敗時は状態ファイルと Discord に残す
+  local p=$1 tag=${2:-} logf=$STATE_DIR/log/$1.last.log rc=0
+  # 処理本体は別プロセスで動かす（bash は if/|| の中だと set -e が効かなくなるため）
+  "$SELF" __backup "$p" "$tag" 2>&1 | tee "$logf" >&2 || rc=${PIPESTATUS[0]}
+  if [[ $rc -ne 0 ]]; then
+    write_status "$p" '.last_backup = (.last_backup // {}) + {failed_at: $at, result: "fail", error: $err}' \
+      --arg at "$(now_iso)" --arg err "$(tail -n 3 "$logf")"
+    notify fail "$p のバックアップに失敗しました: $(tail -n 1 "$logf")"
+    return 1
+  fi
+  if grep -q '(partial)' "$logf"; then notify warn "$p: 一部のファイルが読めませんでした"; else notify ok "$p のバックアップ完了"; fi
+}
+
+cmd_run() {
+  load_config; take_lock
+  # 1日以上前の復旧プレビュー（ステージング）を片付ける
+  find "$STATE_DIR/restore" -mindepth 2 -maxdepth 2 -type d -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+  local -a ps=("$@"); [[ ${#ps[@]} -gt 0 ]] || mapfile -t ps < <(list_products)
+  [[ ${#ps[@]} -gt 0 ]] || die "製品が登録されていません"
+  local p failed=0
+  for p in "${ps[@]}"; do run_backup_logged "$p" || failed=1; done
+  return $failed
+}
+
+# ---------------------------------------------------------------- 状態・一覧
+cmd_status() { # {"schema_version": 1, "products": [...]}（項目を足すだけなら 1 のまま）
+  local max_age=''
+  [[ ${1:-} == --max-age ]] && max_age=${2:?時間を指定してください}
+  shopt -s nullglob
+  local files=() f
+  for f in "$STATE_DIR"/status/*.json; do [[ $f == *.snapshots.json ]] || files+=("$f"); done
+  local all='[]'
+  [[ ${#files[@]} -eq 0 ]] || all=$(jq -s '.' "${files[@]}")
+  jq -n --argjson p "$all" '{schema_version: 1, products: $p}'
+  if [[ -n $max_age ]]; then
+    local stale
+    stale=$(jq --argjson h "$max_age" '[.[] | select(
+        (.last_backup.result // "none") == "fail" or
+        (.last_backup.at_epoch // 0) < (now - $h*3600)
+      )] | length' <<<"$all")
+    if [[ ${#files[@]} -eq 0 ]]; then stale=1; fi
+    [[ $stale -eq 0 ]] || { log "$stale 件の製品が失敗中、または ${max_age} 時間以上バックアップされていません"; return 2; }
+  fi
+}
+
+cmd_list() {
+  local p=${1:?製品名を指定してください}; shift
+  load_config
+  restic_ snapshots --host "$HOST_ID" --tag "product=$p" "$@"
+}
+
+cmd_products() { list_products; }
+
+# ---------------------------------------------------------------- 復旧
+resolve_snapshot() { # <製品> <ID|latest> → 完全 ID（他製品・他ホストのスナップショットは拒否）
+  local p=$1 want=$2 js id
+  js=$(restic_ snapshots --json --host "$HOST_ID" --tag "product=$p")
+  if [[ $want == latest ]]; then
+    id=$(jq -r 'map(select((.tags // []) | index("pre-restore") | not)) | sort_by(.time) | last | .id // empty' <<<"$js")
+  else
+    id=$(jq -r --arg w "$want" '[.[] | select(.id | startswith($w))] | if length==1 then .[0].id else empty end' <<<"$js")
+  fi
+  [[ -n $id ]] || die "$p のスナップショット '$want' が見つかりません（unheardbell list $p で確認）"
+  echo "$id"
+}
+
+env_key_diff() { # 値は出さず、キーの追加・削除・変更だけを表示
+  local a=$1 b=$2
+  diff <(awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/{print $1}' "$a" | sort -u | while read -r k; do
+           printf '%s %s\n' "$k" "$(env_get "$a" "$k" | sha256sum | cut -c1-12)"; done) \
+       <(awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/{print $1}' "$b" | sort -u | while read -r k; do
+           printf '%s %s\n' "$k" "$(env_get "$b" "$k" | sha256sum | cut -c1-12)"; done) \
+    | awk '/^[<>]/{print $2}' | sort -u | sed 's/^/    変更あり: /' || true
+}
+
+# 復旧プレビューを作る。標準出力に plan の JSON を出す（サブシェル内で呼ぶ）
+#   plan.hash = sha256(スナップショット ID ＋ 各パスの差分の全行 ＋ .env の変わるキー)
+#   DB は常にスナップショットの内容で置き換えるので、ハッシュには含めない（本番の DB は刻々と変わるため）
+build_plan() { # <製品> <ID> <ステージング>
+  local p=$1 id=$2 stage=$3
+  load_product "$p"
+  local meta; meta=$(mktemp -d "$STATE_DIR/restore/.plan.XXXXXX")
+  local t; t=$(restic_ snapshots --json "$id" | jq -r '.[0].time')
+  local sd=$stage$DUMP_DIR db_type=null db_bytes=0
+  if [[ -f $sd/db.type ]]; then db_type=$(jq -Rn --arg t "$(cat "$sd/db.type")" '$t'); db_bytes=$(du -sb "$sd" | cut -f1); fi
+  printf '%s\n' "$id" >"$meta/hashinput"
+  local path i=0 paths='[]'
+  for path in "${BACKUP_PATHS[@]}"; do
+    [[ -d $stage$path ]] || continue
+    i=$((i+1))
+    local -a rx=(); mapfile -d '' rx < <(rsync_excludes_for "$path")
+    rsync -a --delete --dry-run --itemize-changes "${rx[@]}" "$stage$path/" "$path/" 2>/dev/null \
+      | grep -v '^\.d' >"$meta/changes.$i" || true
+    : >"$meta/env.$i"
+    if [[ -f $stage$path/.env && -f $path/.env ]]; then
+      env_key_diff "$path/.env" "$stage$path/.env" | sed 's/^ *変更あり: //' >"$meta/env.$i"
+    fi
+    { echo "## $path"; cat "$meta/changes.$i"; echo "## env"; cat "$meta/env.$i"; } >>"$meta/hashinput"
+    paths=$(jq -c --arg path "$path" --rawfile ch "$meta/changes.$i" --rawfile ev "$meta/env.$i" \
+      '. + [{path: $path,
+             changes_count: ($ch | split("\n") | map(select(length>0)) | length),
+             changes: ($ch | split("\n") | map(select(length>0)) | .[0:50]),
+             env_keys_changed: ($ev | split("\n") | map(select(length>0)))}]' <<<"$paths")
+  done
+  local hash; hash=$(sha256sum "$meta/hashinput" | cut -c1-64)
+  rm -rf "$meta"
+  jq -n --arg product "$p" --arg host "$HOST_ID" --arg id "$id" --arg t "$t" --arg h "$hash" \
+        --argjson db_type "$db_type" --argjson db_bytes "$db_bytes" --argjson paths "$paths" \
+    '{product: $product, host: $host, snapshot_id: $id, snapshot_time: $t,
+      plan: {hash: $h}, db: {type: $db_type, bytes: $db_bytes}, paths: $paths}'
+}
+
+print_plan() { # 人が読む形
+  jq -r '"==== 復旧プレビュー: \(.product) ／ スナップショット \(.snapshot_id[0:8])（\(.snapshot_time)）====",
+    (if .db.type then "  DB ダンプ: \(.db.type)  \(.db.bytes) バイト（適用すると DB はこの内容で置き換わります）" else empty end),
+    (.paths[] | "  \(.path): 変更されるファイル \(.changes_count) 件",
+       (.changes[0:20][] | "    \(.)"),
+       (if (.env_keys_changed|length) > 0 then "  .env（値は非表示）:", (.env_keys_changed[] | "    変更あり: \(.)") else empty end)),
+    "  plan: \(.plan.hash[0:16])"' <<<"$1"
+}
+
+cmd_restore() {
+  local p='' snap=latest apply=0 yes=0 json=0 expect='' a
+  while [[ $# -gt 0 ]]; do
+    a=$1; shift
+    case $a in
+      --apply) apply=1 ;; --yes) yes=1 ;; --json) json=1 ;;
+      --expect) expect=${1:?--expect にハッシュを指定してください}; shift ;;
+      -*) die "不明なオプション: $a" ;;
+      *) if [[ -z $p ]]; then p=$a; else snap=$a; fi ;;
+    esac
+  done
+  [[ -n $p ]] || die "使い方: unheardbell restore <製品> [スナップショット] [--json] [--apply [--expect ハッシュ] [--yes]]"
+  load_config; take_lock
+  ( load_product "$p" ) || exit 1
+  local id; id=$(resolve_snapshot "$p" "$snap")
+  local stage=$STATE_DIR/restore/$p/${id:0:8}
+  rm -rf "$stage"; mkdir -p "$stage"
+  log "スナップショット ${id:0:8} を $stage に展開しています"
+  restic_ restore "$id" --target "$stage" >/dev/null
+
+  local plan; plan=$( build_plan "$p" "$id" "$stage" ) || true
+  [[ -n $plan ]] || die "復旧プレビューを作れませんでした"
+  local hash; hash=$(jq -r '.plan.hash' <<<"$plan")
+  if [[ $json -eq 1 ]]; then echo "$plan"; else print_plan "$plan"; fi
+
+  if [[ $apply -ne 1 ]]; then
+    if [[ $json -ne 1 ]]; then
+      echo
+      echo "まだ何も変更していません。本番に戻すには:"
+      echo "  sudo unheardbell restore $p ${id:0:8} --apply --expect ${hash:0:16}"
+    fi
+    return 0
+  fi
+
+  # 見てから実行：プレビューのあとで本番が変わっていたら止める（kevward の apply --expect-plan と同じ考え方）
+  if [[ -n $expect ]]; then
+    [[ ${#expect} -ge 16 && $hash == "$expect"* ]] || { log "plan が一致しません（期待 ${expect:0:16}、現在 ${hash:0:16}）"; exit 4; }
+  elif [[ $yes -ne 1 ]]; then
+    [[ -t 0 ]] || die "--apply を対話なしで実行するには --expect か --yes が必要です"
+    local ans; read -r -p "本番の $p をスナップショット ${id:0:8} で上書きします。製品名を入力して確定: " ans
+    [[ $ans == "$p" ]] || die "中止しました"
+  fi
+
+  log "安全のため、現在の状態をバックアップします（タグ pre-restore）"
+  run_backup_logged "$p" pre-restore || die "直前バックアップに失敗したため、復旧を中止しました"
+
+  local rc=0
+  "$SELF" __apply "$p" "$stage" || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    write_status "$p" '.last_restore = {at: $at, snapshot_id: $id, result: "fail"}' --arg at "$(now_iso)" --arg id "$id"
+    notify fail "$p の復旧に失敗しました（スナップショット ${id:0:8}）。直前の状態は pre-restore タグに残っています"
+    die "復旧に失敗しました。直前の状態は 'unheardbell list $p' の pre-restore タグから戻せます"
+  fi
+  write_status "$p" '.last_restore = {at: $at, snapshot_id: $id, result: "ok"}' --arg at "$(now_iso)" --arg id "$id"
+  notify ok "$p をスナップショット ${id:0:8} に復旧しました"
+  log "復旧完了: $p ← ${id:0:8}"
+  rm -rf "$stage"
+}
+
+# ---------------------------------------------------------------- 検証
+verify_dump() { # <ダンプディレクトリ>
+  local d=$1
+  case $(cat "$d/db.type") in
+    mysql|mariadb) gzip -t "$d/db.sql.gz" && zcat "$d/db.sql.gz" | tail -n 1 | grep -q 'Dump completed' ;;
+    pgsql) pg_restore -l "$d/db.pgdump" >/dev/null ;;
+    sqlite) [[ $(sqlite3 "$d/db.sqlite" 'PRAGMA integrity_check;') == ok ]] ;;
+  esac
+}
+
+verify_product() { # 別プロセスで実行される
+  load_product "$1"
+  local id tmp
+  id=$(resolve_snapshot "$PRODUCT" latest)
+  tmp=$(mktemp -d "$STATE_DIR/restore/.verify.XXXXXX")
+  # shellcheck disable=SC2064  # 今の値で固定したい
+  trap "rm -rf '$tmp'" EXIT
+  restic_ restore "$id" --target "$tmp" --include "$DUMP_DIR" >/dev/null
+  if [[ -f $tmp$DUMP_DIR/db.type ]]; then
+    verify_dump "$tmp$DUMP_DIR" || die "$PRODUCT: ダンプが壊れています"
+    log "$PRODUCT: 最新ダンプの復元テスト OK（${id:0:8}）"
+  else
+    log "$PRODUCT: DB ダンプなし（ファイルのみの製品）"
+  fi
+}
+
+cmd_verify() {
+  load_config; take_lock
+  local failed=0 p
+  log "リポジトリを検査しています（データの ${VERIFY_SUBSET:-5%} を読み出し）"
+  if ! restic_ check --read-data-subset="${VERIFY_SUBSET:-5%}" >&2; then
+    notify fail "リポジトリ検査（restic check）でエラーが出ました"; failed=1
+  fi
+  for p in $(list_products); do
+    local res=ok
+    if ! "$SELF" __verify "$p"; then res=fail; failed=1; notify fail "$p: 復元テストに失敗しました"; fi
+    write_status "$p" '.last_verify = {at: $at, result: $res}' --arg at "$(now_iso)" --arg res "$res"
+  done
+  return $failed
+}
+
+# ---------------------------------------------------------------- ジョブ（時間のかかる操作を ssh-gate から非同期に動かす）
+# 状態は $STATE_DIR/jobs/<id>.json。形は kevward の job.get に合わせる
+#   {id, kind, product, state: starting|running|succeeded|failed, exit_code, code, result, log_tail, started_at, finished_at}
+job_start() { # <種類> <製品> <unheardbell の引数...> → job id を出力
+  local kind=$1 prod=$2; shift 2
+  local jd=$STATE_DIR/jobs id
+  install -d -m 0700 "$jd"
+  find "$jd" -maxdepth 1 -type f -mtime +14 -delete 2>/dev/null || true
+  id=$(date +%Y%m%d-%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+  jq -n --arg id "$id" --arg kind "$kind" --arg p "$prod" --arg at "$(now_iso)" \
+    '{id: $id, kind: $kind, product: (if $p == "" then null else $p end), state: "starting",
+      exit_code: null, code: null, result: null, log_tail: [], started_at: $at, finished_at: null}' >"$jd/$id.json"
+  if command -v systemd-run >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemd-run --quiet --collect --unit "unheardbell-job-$id" -p Nice=10 -p IOSchedulingClass=idle \
+      "$SELF" __job "$id" "$@" >/dev/null
+  else
+    setsid nohup "$SELF" __job "$id" "$@" >/dev/null 2>&1 </dev/null &
+  fi
+  echo "$id"
+}
+
+run_job() { # __job <id> <引数...>（別プロセス）
+  local id=$1; shift
+  local jd=$STATE_DIR/jobs f out err rc=0
+  f=$jd/$id.json out=$jd/$id.out err=$jd/$id.log
+  jq '.state = "running"' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+  UNHEARDBELL_LOCK_WAIT=${UNHEARDBELL_LOCK_WAIT:-3600} "$SELF" "$@" >"$out" 2>"$err" </dev/null || rc=$?
+  local result=null code=null
+  if jq -e . "$out" >/dev/null 2>&1 && [[ -s $out ]]; then result=$(jq -c . "$out"); fi
+  case $rc in 0) ;; 4) code='"conflict"' ;; *) code='"internal"' ;; esac
+  jq --argjson rc "$rc" --argjson result "$result" --argjson code "$code" --arg at "$(now_iso)" \
+     --rawfile log "$err" \
+    '.state = (if $rc == 0 then "succeeded" else "failed" end) | .exit_code = $rc | .code = $code
+     | .result = $result | .finished_at = $at
+     | .log_tail = ($log | split("\n") | map(select(length > 0)) | .[-30:])' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+  rm -f "$out"
+}
+
+# ---------------------------------------------------------------- ssh-gate（kevward の backup.* の中継先）
+# 決まりは kevward の docs/ssh-gate-protocol.md（v1）に合わせる：
+#   標準入力に 1 行の JSON {"op": "...", "args": {...}}（256 KiB・10 秒まで）
+#   標準出力に 1 行の JSON：成功 {"ok":true,"data":{...}}／失敗 {"ok":false,"error":"…","code":"…"}
+#   終了コードは成功 0、失敗 2。operate は root で呼ばれる。read はどのユーザーでもよい
+GATE_READ_OPS=(backup.capabilities backup.status backup.list)
+GATE_OPERATE_OPS=(backup.run backup.verify backup.restore.preview backup.restore.apply backup.job.get)
+
+gate_ok() { jq -cn --argjson d "$1" '{ok: true, data: $d}'; exit 0; }
+gate_err() { jq -cn --arg c "$1" --arg m "$2" '{ok: false, error: $m, code: $c}'; exit 2; }
+gate_log() {
+  logger -t unheardbell-gate -- "op=$1 role=$GATE_ROLE client=${UNHEARDBELL_GATE_CLIENT:-unknown} key=${UNHEARDBELL_GATE_KEY_ID:--} result=$2" 2>/dev/null || true
+}
+in_list() { local x=$1; shift; local y; for y in "$@"; do [[ $x == "$y" ]] && return 0; done; return 1; }
+
+cmd_ssh_gate() {
+  GATE_ROLE=''
+  [[ ${1:-} == --role && -n ${2:-} ]] && GATE_ROLE=$2
+  local req
+  req=$(LC_ALL=C timeout 10 head -c 262145 || true)
+  [[ $(LC_ALL=C; echo ${#req}) -le 262144 ]] || gate_err too_large "request is larger than 256 KiB"
+  in_list "$GATE_ROLE" read operate || gate_err bad_request "--role must be read or operate"
+  if [[ $GATE_ROLE == operate && $EUID -ne 0 ]]; then gate_err forbidden "operate role must run as root"; fi
+  jq -e 'type == "object" and (.op | type == "string") and ((.args // {}) | type == "object")' \
+    >/dev/null 2>&1 <<<"$req" || gate_err bad_request "request must be {\"op\": string, \"args\": object}"
+  local op args
+  op=$(jq -r '.op' <<<"$req"); args=$(jq -c '.args // {}' <<<"$req")
+  if in_list "$op" "${GATE_OPERATE_OPS[@]}"; then
+    [[ $GATE_ROLE == operate ]] || gate_err forbidden "$op needs the operate role"
+    ( load_config ) >/dev/null 2>&1 || gate_err unavailable "unheardbell is not configured on this host"
+    load_config 2>/dev/null
+  elif ! in_list "$op" "${GATE_READ_OPS[@]}"; then
+    gate_err unknown_op "unknown op: $op"
+  fi
+  arg() { jq -r --arg k "$1" '.[$k] // empty | if type == "string" then . else error("type") end' <<<"$args" 2>/dev/null \
+            || gate_err bad_request "args.$1 must be a string"; }
+  check_product() {
+    [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || gate_err bad_request "bad product name"
+    [[ -f $CONF_DIR/products.d/$1.conf ]] || gate_err not_found "no such product: $1"
+  }
+
+  case $op in
+    backup.capabilities)
+      local ops; ops=$(printf '%s\n' "${GATE_READ_OPS[@]}" | jq -R . | jq -s .)
+      if [[ $GATE_ROLE == operate ]]; then ops=$(printf '%s\n' "${GATE_READ_OPS[@]}" "${GATE_OPERATE_OPS[@]}" | jq -R . | jq -s .); fi
+      gate_ok "$(jq -cn --arg v "$UNHEARDBELL_VERSION" --argjson pr "$GATE_PROTOCOL" --arg r "$GATE_ROLE" \
+        --arg h "$HOST_ID" --argjson ops "$ops" \
+        '{version: $v, protocol: $pr, schema_version: 1, role: $r, ops: $ops}')" ;;
+    backup.status)
+      local st; st=$(cmd_status 2>/dev/null) || true
+      [[ -n $st ]] || gate_err internal "status is not readable"
+      gate_ok "$st" ;;
+    backup.list)
+      local p; p=$(arg product)
+      [[ $p =~ ^[A-Za-z0-9._-]+$ ]] || gate_err bad_request "bad product name"
+      local f=$STATE_DIR/status/$p.snapshots.json
+      [[ -r $f ]] || gate_err not_found "no snapshot list yet for $p (run a backup first)"
+      gate_ok "$(jq -c . "$f")" ;;
+    backup.run)
+      local -a ps=()
+      if jq -e 'has("products")' >/dev/null <<<"$args"; then
+        jq -e '.products | type == "array" and all(type == "string")' >/dev/null <<<"$args" \
+          || gate_err bad_request "args.products must be an array of strings"
+        mapfile -t ps < <(jq -r '.products[]' <<<"$args")
+        local p; for p in "${ps[@]}"; do check_product "$p"; done
+      fi
+      local id; id=$(job_start backup "${ps[*]:-}" run "${ps[@]}")
+      gate_log "$op" "job=$id"; gate_ok "$(jq -cn --arg id "$id" '{job_id: $id}')" ;;
+    backup.verify)
+      local id; id=$(job_start verify '' verify)
+      gate_log "$op" "job=$id"; gate_ok "$(jq -cn --arg id "$id" '{job_id: $id}')" ;;
+    backup.restore.preview)
+      local p s; p=$(arg product); s=$(arg snapshot); s=${s:-latest}; check_product "$p"
+      [[ $s == latest || $s =~ ^[0-9a-f]{8,64}$ ]] || gate_err bad_request "bad snapshot id"
+      local id; id=$(job_start restore.preview "$p" restore "$p" "$s" --json)
+      gate_log "$op" "job=$id product=$p snapshot=$s"; gate_ok "$(jq -cn --arg id "$id" '{job_id: $id}')" ;;
+    backup.restore.apply)
+      local p s e; p=$(arg product); s=$(arg snapshot); e=$(arg expect); check_product "$p"
+      [[ $s =~ ^[0-9a-f]{8,64}$ ]] || gate_err bad_request "args.snapshot (hex id from preview) is required"
+      [[ $e =~ ^[0-9a-f]{16,64}$ ]] || gate_err bad_request "args.expect (plan.hash from preview) is required"
+      local id; id=$(job_start restore.apply "$p" restore "$p" "$s" --apply --expect "$e" --json)
+      gate_log "$op" "job=$id product=$p snapshot=${s:0:8} expect=${e:0:16}"
+      gate_ok "$(jq -cn --arg id "$id" '{job_id: $id}')" ;;
+    backup.job.get)
+      local id; id=$(arg id)
+      [[ $id =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$ ]] || gate_err bad_request "bad job id"
+      [[ -r $STATE_DIR/jobs/$id.json ]] || gate_err not_found "no such job: $id"
+      gate_ok "$(jq -c . "$STATE_DIR/jobs/$id.json")" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- エントリポイント
+main() {
+  local cmd=${1:-help}; shift || true
+  case $cmd in
+    help|-h|--help|--version|status|ssh-gate) ;;  # status と ssh-gate（read）は root でなくてよい
+    *) [[ $EUID -eq 0 ]] || die "root で実行してください" ;;
+  esac
+  case $cmd in
+    run) cmd_run "$@" ;;
+    status) cmd_status "$@" ;;
+    list) cmd_list "$@" ;;
+    restore) cmd_restore "$@" ;;
+    verify) cmd_verify "$@" ;;
+    products) cmd_products ;;
+    ssh-gate) cmd_ssh_gate "$@" ;;
+    # 内部用（親プロセスがロックを持った状態で呼ぶ）
+    __backup) load_config; backup_product "$@" ;;
+    __apply) load_config; load_product "$1"; restore_apply "$2"; post_restore_check ;;
+    __verify) load_config; verify_product "$1" ;;
+    __job) load_config; run_job "$@" ;;
+    --version) echo "unheardbell $UNHEARDBELL_VERSION" ;;
+    help|-h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "不明なコマンド: $cmd（unheardbell help）" ;;
+  esac
+}
+main "$@"

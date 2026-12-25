@@ -1,0 +1,11 @@
+[Unit]
+Description=unheardbell nightly backup
+Wants=network-online.target
+After=network-online.target tailscaled.service mysql.service mariadb.service postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/unheardbell run
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=4h

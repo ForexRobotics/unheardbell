@@ -1,0 +1,10 @@
+[Unit]
+Description=unheardbell: forget/prune/check all host repositories
+RequiresMountsFor=@DATA_DIR@
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/test -f @DATA_DIR@/.unheardbell-store
+ExecStart=/usr/local/sbin/unheardbell-prune
+Nice=10
+IOSchedulingClass=idle

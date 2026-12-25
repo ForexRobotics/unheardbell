@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" role="img" aria-label="unheardbell">
+<title>unheardbell</title>
+<rect width="80" height="80" rx="17.6" fill="#111111"/>
+<g transform="translate(8 8)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M32 8 L32 15" stroke="#FFFFFF" stroke-width="3.2"/>
+<path d="M17 46 C17 30 22 15 32 15 C42 15 47 30 47 46 L51 50 L13 50 L17 46" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="3.2"/>
+<path d="M27.5 55 C27.5 59 36.5 59 36.5 55" stroke="#FFFFFF" stroke-width="3.2"/>
+<circle cx="32" cy="34" r="8.5" stroke="#111111" stroke-width="2.8"/>
+<path d="M32 34 L32 39.5 M32 34 L36.4 35.2" stroke="#111111" stroke-width="2.8"/>
+<path d="M9 27 C5.5 32 5.5 38 9 43 M55 27 C58.5 32 58.5 38 55 43" stroke="#FFFFFF" stroke-width="3" stroke-dasharray="2 4"/>
+</g>
+</svg>

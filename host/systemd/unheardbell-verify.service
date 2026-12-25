@@ -1,0 +1,11 @@
+[Unit]
+Description=unheardbell weekly verify (repository check + restore test)
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/unheardbell verify
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=4h

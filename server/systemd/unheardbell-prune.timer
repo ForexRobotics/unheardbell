@@ -1,0 +1,9 @@
+[Unit]
+Description=unheardbell prune (daily JST 12:00, after the night backups)
+
+[Timer]
+OnCalendar=*-*-* 12:00:00 Asia/Tokyo
+Persistent=true
+
+[Install]
+WantedBy=timers.target

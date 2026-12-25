@@ -1,0 +1,10 @@
+[Unit]
+Description=unheardbell nightly backup (JST 03:30 + up to 30 min)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Asia/Tokyo
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
