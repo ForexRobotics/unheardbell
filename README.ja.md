@@ -4,7 +4,8 @@
 
 [![CI](https://github.com/ForexRobotics/unheardbell/actions/workflows/ci.yml/badge.svg)](https://github.com/ForexRobotics/unheardbell/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![bash](https://img.shields.io/badge/bash-4.4%2B-blue.svg)](host/unheardbell)
+[![PyPI](https://img.shields.io/pypi/v/unheardbell.svg)](https://pypi.org/project/unheardbell/)
+[![bash](https://img.shields.io/badge/bash-4.4%2B-blue.svg)](unheardbell/host/unheardbell)
 
 **Linux サーバの製品ごとのバックアップと、1 コマンドの復旧。保存先は追加専用です。**
 
@@ -40,12 +41,23 @@ timer で**バックアップ**し、一致する plan を付けて明示した�
 
 受け口はインターネットに出さないでください。例では [Tailscale](https://tailscale.com/) を使っています。
 
+**おすすめ：`/opt/unheardbell` の venv に入れる**（受け口とサーバで同じ）：
+
+```bash
+sudo apt install -y python3-venv
+sudo python3 -m venv /opt/unheardbell
+sudo /opt/unheardbell/bin/pip install unheardbell
+```
+
+- 中身は bash の本体と、5 つのコマンドです：`unheardbell`、`unheardbell-install-host`、`unheardbell-setup-server`、`unheardbell-add-host`、`unheardbell-prune`。
+- セットアップのコマンドが `/usr/local/sbin/unheardbell*` を venv へのリンクにします。そのため `sudo unheardbell …` がそのまま使え、更新は `pip install -U` だけで済みます。
+
+> **注意：** Ubuntu 24.04 や Debian では、そのままの `pip install unheardbell` は [PEP 668](https://peps.python.org/pep-0668/)（`externally-managed-environment`）で止められます。上のように venv を使ってください。サーバで `--break-system-packages` は使わないでください。
+
 **受け口**（いつも動いている Linux。データは NFS で NAS に置けます）：
 
 ```bash
-git clone https://github.com/ForexRobotics/unheardbell
-cd unheardbell/server
-sudo ./setup-backup-server.sh --nfs <NASのIP>:/volume1/unheardbell   # --nfs なしならローカルのディスク
+sudo /opt/unheardbell/bin/unheardbell-setup-server --nfs <NASのIP>:/volume1/unheardbell   # --nfs なしならローカルのディスク
 sudo unheardbell-add-host web1                                      # サーバ 1 台につき 1 回
 sudo cat /etc/unheardbell-server/keys/web1.pass                     # オフラインに控える。鍵がないと戻せません
 ```
@@ -58,9 +70,7 @@ sudo cat /etc/unheardbell-server/keys/web1.pass                     # オフラ�
 
 ```bash
 sudo tailscale up --advertise-tags=tag:backup-client --shields-up   # Tailscale を使う場合
-git clone https://github.com/ForexRobotics/unheardbell
-cd unheardbell/host
-sudo ./install-host.sh --bundle /tmp/web1.env \
+sudo /opt/unheardbell/bin/unheardbell-install-host --bundle /tmp/web1.env \
   --products "laravel-app system" --app-dir /var/www/app \
   --discord-webhook 'https://discord.com/api/webhooks/…' --run-now
 shred -u /tmp/web1.env
@@ -76,7 +86,26 @@ Tailscale なら、バックアップを送るサーバを受け口の番号だ�
 ]
 ```
 
-**必要なもの：** systemd と bash 4.4 以上の Linux。Ubuntu 22.04・24.04（x86_64）で試しています。arm64 用のファイルもハッシュで照合します。
+**更新**（設定・マニフェスト・データはそのまま）：
+
+```bash
+sudo /opt/unheardbell/bin/pip install -U unheardbell
+sudo /opt/unheardbell/bin/unheardbell-install-host    # サーバ：restic・timer・リンクを新しくする
+sudo /opt/unheardbell/bin/unheardbell-setup-server    # 受け口
+```
+
+git から入れた 0.2.x からの移行も同じです。venv に入れて、セットアップのコマンドを 1 回動かすと、コピーしてあったファイルがリンクに置き換わります。
+
+**ソースから**（開発用）：
+
+```bash
+git clone https://github.com/ForexRobotics/unheardbell
+cd unheardbell
+sudo bash unheardbell/server/setup-backup-server.sh …   # 受け口
+sudo bash unheardbell/host/install-host.sh …            # サーバ
+```
+
+**必要なもの：** systemd、bash 4.4 以上、Python 3.10 以上（コマンドの入口にだけ使います）の Linux。Ubuntu 22.04・24.04（x86_64）で試しています。arm64 用のファイルもハッシュで照合します。
 
 - サーバ：`jq`・`rsync`・`bzip2`・`curl`（インストーラが入れます）と、製品の DB の道具。
 - 受け口：`apache2-utils`。保存先が NFS なら `nfs-common`。
@@ -86,8 +115,8 @@ Tailscale なら、バックアップを送るサーバを受け口の番号だ�
 
 | 製品 | マニフェスト | DB | 復旧 |
 |---|---|---|---|
-| Laravel のアプリ | [`examples/laravel-app.conf`](examples/laravel-app.conf) | MySQL、MariaDB、PostgreSQL・SQLite *（CI はまだ）* | 自動。メンテナンスモードで |
-| サーバの設定 | [`host/products.d/system.conf`](host/products.d/system.conf) | — | プレビューだけ（`/etc`・cron・`/root`）。戻すのは手で |
+| Laravel のアプリ | [`unheardbell/examples/laravel-app.conf`](unheardbell/examples/laravel-app.conf) | MySQL、MariaDB、PostgreSQL・SQLite *（CI はまだ）* | 自動。メンテナンスモードで |
+| サーバの設定 | [`unheardbell/host/products.d/system.conf`](unheardbell/host/products.d/system.conf) | — | プレビューだけ（`/etc`・cron・`/root`）。戻すのは手で |
 
 ほかの製品は、マニフェストを 1 つ書けば足せます。[マニフェスト](#マニフェスト) を見てください。
 

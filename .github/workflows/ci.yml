@@ -9,20 +9,28 @@ permissions:
   contents: read
 
 jobs:
-  shellcheck:
+  lint:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck -S warning host/unheardbell host/*.sh server/*.sh tests/*.sh
+        run: shellcheck -S warning unheardbell/host/unheardbell unheardbell/host/*.sh unheardbell/server/*.sh tests/*.sh
+      - name: Versions agree (pyproject, script, changelog)
+        run: |
+          py=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          sh=$(sed -n 's/^UNHEARDBELL_VERSION=//p' unheardbell/host/unheardbell)
+          cl=$(sed -n 's/^## \([0-9][0-9.]*\).*/\1/p' CHANGELOG.md | head -n1)
+          echo "pyproject=$py script=$sh changelog=$cl"
+          [ "$py" = "$sh" ] && [ "$py" = "$cl" ]
 
   e2e:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
+        mode: [source, pip]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,7 +39,15 @@ jobs:
       - name: Prerequisites
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q apache2-utils jq rsync bzip2 php-cli
+          sudo apt-get install -y -q apache2-utils jq rsync bzip2 php-cli python3-venv
           sudo systemctl start mysql
+      - name: Install with pip (as a user would)
+        if: matrix.mode == 'pip'
+        run: |
+          python3 -m venv /tmp/build-venv
+          /tmp/build-venv/bin/pip install -q build
+          /tmp/build-venv/bin/python -m build
+          sudo python3 -m venv /opt/unheardbell
+          sudo /opt/unheardbell/bin/pip install -q dist/*.whl
       - name: End-to-end
-        run: sudo MYSQL_ROOT_ARGS="-uroot -proot" bash tests/e2e.sh
+        run: sudo MYSQL_ROOT_ARGS="-uroot -proot" UHB_MODE=${{ matrix.mode }} UHB_PIP_BIN=/opt/unheardbell/bin bash tests/e2e.sh

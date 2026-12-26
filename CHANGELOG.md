@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — on PyPI (2026-12)
+
+- Install and upgrade with pip: `sudo python3 -m venv /opt/unheardbell && sudo /opt/unheardbell/bin/pip install unheardbell`, then `pip install -U unheardbell`.
+- New commands, all in the venv: `unheardbell-install-host`, `unheardbell-setup-server`, `unheardbell-add-host`, `unheardbell-prune`. The setup commands link `/usr/local/sbin/unheardbell*` to them instead of copying files. Running a setup command once moves a 0.2.x install (copied files) to links.
+- The scripts moved into the package: `unheardbell/host/`, `unheardbell/server/`, `unheardbell/examples/`.
+- The tool calls itself through bash, because wheels don't keep the executable bit.
+- The receiver commands are put in place even with `SKIP_SYSTEMD=1`.
+- The warning about local disk is shown only when the store isn't a mount point.
+- CI runs the end-to-end test from source and from the wheel, and checks that pyproject, the script and the changelog agree on the version. Tags `v*` publish to PyPI through Trusted Publishing.
+
 ## 0.2.1 — first public release (2026-12)
 
 - `unheardbell ssh-gate --role <read|operate>` (kevward ssh-gate protocol v1). Long operations run as jobs; `backup.restore.apply` requires the preview's plan hash.

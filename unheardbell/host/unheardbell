@@ -18,7 +18,7 @@
 set -Eeuo pipefail
 umask 077
 
-UNHEARDBELL_VERSION=0.2.1
+UNHEARDBELL_VERSION=0.3.0
 GATE_PROTOCOL=1
 CONF_DIR=${UNHEARDBELL_CONF_DIR:-/etc/unheardbell}
 STATE_DIR=${UNHEARDBELL_STATE_DIR:-/var/lib/unheardbell}
@@ -27,6 +27,8 @@ HOST_ID=${UNHEARDBELL_HOST:-$(hostname -s)}
 export RESTIC_CACHE_DIR=${RESTIC_CACHE_DIR:-/var/cache/unheardbell}
 RESTIC_BIN=${RESTIC_BIN:-restic}
 SELF=$(readlink -f "$0")
+# 自分を呼び直すときは bash 経由にする（pip で入れると、パッケージ内のこのファイルに実行権限がないため）
+BASH_BIN=${BASH:-/bin/bash}
 
 log() { printf '%s [unheardbell] %s\n' "$(date '+%F %T')" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -290,7 +292,7 @@ backup_product() { # サブシェル内で実行される
 run_backup_logged() { # <製品> [追加タグ]  … 失敗時は状態ファイルと Discord に残す
   local p=$1 tag=${2:-} logf=$STATE_DIR/log/$1.last.log rc=0
   # 処理本体は別プロセスで動かす（bash は if/|| の中だと set -e が効かなくなるため）
-  "$SELF" __backup "$p" "$tag" 2>&1 | tee "$logf" >&2 || rc=${PIPESTATUS[0]}
+  "$BASH_BIN" "$SELF" __backup "$p" "$tag" 2>&1 | tee "$logf" >&2 || rc=${PIPESTATUS[0]}
   if [[ $rc -ne 0 ]]; then
     write_status "$p" '.last_backup = (.last_backup // {}) + {failed_at: $at, result: "fail", error: $err}' \
       --arg at "$(now_iso)" --arg err "$(tail -n 3 "$logf")"
@@ -455,7 +457,7 @@ cmd_restore() {
   run_backup_logged "$p" pre-restore || die "直前バックアップに失敗したため、復旧を中止しました"
 
   local rc=0
-  "$SELF" __apply "$p" "$stage" || rc=$?
+  "$BASH_BIN" "$SELF" __apply "$p" "$stage" || rc=$?
   if [[ $rc -ne 0 ]]; then
     write_status "$p" '.last_restore = {at: $at, snapshot_id: $id, result: "fail"}' --arg at "$(now_iso)" --arg id "$id"
     notify fail "$p の復旧に失敗しました（スナップショット ${id:0:8}）。直前の状態は pre-restore タグに残っています"
@@ -502,7 +504,7 @@ cmd_verify() {
   fi
   for p in $(list_products); do
     local res=ok
-    if ! "$SELF" __verify "$p"; then res=fail; failed=1; notify fail "$p: 復元テストに失敗しました"; fi
+    if ! "$BASH_BIN" "$SELF" __verify "$p"; then res=fail; failed=1; notify fail "$p: 復元テストに失敗しました"; fi
     write_status "$p" '.last_verify = {at: $at, result: $res}' --arg at "$(now_iso)" --arg res "$res"
   done
   return $failed
@@ -522,9 +524,9 @@ job_start() { # <種類> <製品> <unheardbell の引数...> → job id を出�
       exit_code: null, code: null, result: null, log_tail: [], started_at: $at, finished_at: null}' >"$jd/$id.json"
   if command -v systemd-run >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemd-run --quiet --collect --unit "unheardbell-job-$id" -p Nice=10 -p IOSchedulingClass=idle \
-      "$SELF" __job "$id" "$@" >/dev/null
+      "$BASH_BIN" "$SELF" __job "$id" "$@" >/dev/null
   else
-    setsid nohup "$SELF" __job "$id" "$@" >/dev/null 2>&1 </dev/null &
+    setsid nohup "$BASH_BIN" "$SELF" __job "$id" "$@" >/dev/null 2>&1 </dev/null &
   fi
   echo "$id"
 }
@@ -534,7 +536,7 @@ run_job() { # __job <id> <引数...>（別プロセス）
   local jd=$STATE_DIR/jobs f out err rc=0
   f=$jd/$id.json out=$jd/$id.out err=$jd/$id.log
   jq '.state = "running"' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
-  UNHEARDBELL_LOCK_WAIT=${UNHEARDBELL_LOCK_WAIT:-3600} "$SELF" "$@" >"$out" 2>"$err" </dev/null || rc=$?
+  UNHEARDBELL_LOCK_WAIT=${UNHEARDBELL_LOCK_WAIT:-3600} "$BASH_BIN" "$SELF" "$@" >"$out" 2>"$err" </dev/null || rc=$?
   local result=null code=null
   if jq -e . "$out" >/dev/null 2>&1 && [[ -s $out ]]; then result=$(jq -c . "$out"); fi
   case $rc in 0) ;; 4) code='"conflict"' ;; *) code='"internal"' ;; esac

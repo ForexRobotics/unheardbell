@@ -3,13 +3,22 @@
 # End-to-end test: receiver (rest-server, append-only) + one host with a Laravel-like app on MySQL/MariaDB.
 # Runs as root on a throwaway machine (CI runner or VM). It writes to /etc, /srv, /var/lib and /var/www.
 #
-#   sudo MYSQL_ROOT_ARGS="-uroot -proot" bash tests/e2e.sh
+#   sudo MYSQL_ROOT_ARGS="-uroot -proot" bash tests/e2e.sh                 # scripts from this tree
+#   sudo UHB_MODE=pip UHB_PIP_BIN=/opt/unheardbell/bin bash tests/e2e.sh   # commands installed with pip
 set -Eeuo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MYSQL_ROOT_ARGS=${MYSQL_ROOT_ARGS:--uroot}
 APP=/var/www/e2e-app
 LISTEN=127.0.0.1:18000
 export SKIP_SYSTEMD=1 SKIP_APT=1
+if [[ ${UHB_MODE:-source} == pip ]]; then
+  B=${UHB_PIP_BIN:?UHB_PIP_BIN is the venv bin directory}
+  SETUP=("$B/unheardbell-setup-server"); ADDHOST=("$B/unheardbell-add-host")
+  INSTALL=("$B/unheardbell-install-host"); PRUNE=("$B/unheardbell-prune")
+else
+  SETUP=(bash "$ROOT/unheardbell/server/setup-backup-server.sh"); ADDHOST=(bash "$ROOT/unheardbell/server/add-host.sh")
+  INSTALL=(bash "$ROOT/unheardbell/host/install-host.sh"); PRUNE=(bash "$ROOT/unheardbell/server/unheardbell-prune.sh")
+fi
 
 pass=0
 ok()   { pass=$((pass+1)); echo "ok $pass - $*"; }
@@ -20,7 +29,7 @@ sql()  { mysql $MYSQL_ROOT_ARGS -N -e "$1" 2>/dev/null; }
 [[ $EUID -eq 0 ]] || fail "run as root"
 
 # ---------------------------------------------------------------- receiver
-"$ROOT/server/setup-backup-server.sh" --listen "$LISTEN" >/dev/null
+"${SETUP[@]}" --listen "$LISTEN" >/dev/null
 # shellcheck disable=SC1091
 . /etc/unheardbell-server/server.env
 runuser -u restic -- /usr/local/bin/rest-server --path "$DATA_DIR" --listen "$LISTEN" \
@@ -32,7 +41,7 @@ sleep 1
 runuser -u nobody -- test -x "$DATA_DIR" && fail "nobody can enter the store"
 ok "receiver set up, store hidden from other users"
 
-"$ROOT/server/add-host.sh" web1 >/dev/null
+"${ADDHOST[@]}" web1 >/dev/null
 pkill -HUP -x rest-server; sleep 1
 ok "host registered"
 
@@ -41,7 +50,7 @@ sql "DROP DATABASE IF EXISTS e2e; CREATE DATABASE e2e CHARACTER SET utf8mb4;
      DROP USER IF EXISTS 'e2e'@'localhost'; CREATE USER 'e2e'@'localhost' IDENTIFIED BY 'p@ss\"w:1';
      GRANT ALL ON e2e.* TO 'e2e'@'localhost';
      CREATE TABLE e2e.items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20)) ENGINE=InnoDB;
-     INSERT INTO e2e.items (name) VALUES ('a'),('b'),('c');"
+     INSERT INTO e2e.items (name) VALUES ('a'),('b'),('c');" || fail "MySQL/MariaDB is not reachable with MYSQL_ROOT_ARGS"
 rm -rf "$APP"
 mkdir -p "$APP"/{public,vendor,storage/app/public,storage/logs,storage/framework/{cache/data,sessions,views}}
 cat >"$APP/.env" <<'EOF'
@@ -67,12 +76,17 @@ chown -R www-data:www-data "$APP"
 ok "app and database prepared"
 
 # ---------------------------------------------------------------- host install and backup
-"$ROOT/host/install-host.sh" --bundle /etc/unheardbell-server/bundles/web1.env \
+"${INSTALL[@]}" --bundle /etc/unheardbell-server/bundles/web1.env \
   --products laravel-app --app-dir "$APP" --run-now >/tmp/e2e-install.log 2>&1 || { cat /tmp/e2e-install.log; fail "install"; }
 st=$(unheardbell status)
 [[ $(jq -r '.schema_version' <<<"$st") == 1 ]] || fail "schema_version"
 [[ $(jq -r '.products[0].last_backup.result' <<<"$st") == ok ]] || fail "first backup"
-ok "installed, first backup ok"
+[[ $(unheardbell --version) == "unheardbell $(sed -n 's/^UNHEARDBELL_VERSION=//p' "$ROOT/unheardbell/host/unheardbell")" ]] || fail "version"
+if [[ ${UHB_MODE:-source} == pip ]]; then
+  [[ $(readlink -f /usr/local/sbin/unheardbell) == "$(readlink -f "$B/unheardbell")" ]] || fail "/usr/local/sbin/unheardbell must link to the pip command"
+  [[ -L /usr/local/sbin/unheardbell-prune ]] || fail "receiver commands must link to the pip commands"
+fi
+ok "installed ($([[ ${UHB_MODE:-source} == pip ]] && echo pip || echo source)), first backup ok"
 
 # shellcheck disable=SC1091
 ( set -a; . /etc/unheardbell/unheardbell.env; set +a
@@ -133,7 +147,7 @@ unheardbell run laravel-app >/dev/null 2>&1 && fail "group-writable manifest was
 chmod g-w /etc/unheardbell/products.d/laravel-app.conf
 ok "group-writable manifest refused"
 
-"$ROOT/server/unheardbell-prune.sh" >/dev/null 2>&1 || fail "prune"
+"${PRUNE[@]}" >/dev/null 2>&1 || fail "prune"
 ok "receiver prune and check"
 
 echo "all $pass checks passed"

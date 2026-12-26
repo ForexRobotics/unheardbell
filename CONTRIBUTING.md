@@ -18,12 +18,13 @@ Thanks for helping. Unheard Bell is small on purpose: a bash front end over rest
 ## Dev loop
 
 ```bash
-shellcheck -S warning host/unheardbell host/*.sh server/*.sh tests/*.sh
+shellcheck -S warning unheardbell/host/unheardbell unheardbell/host/*.sh unheardbell/server/*.sh tests/*.sh
 # on a throwaway VM (needs root, MySQL/MariaDB, php-cli, apache2-utils):
-sudo MYSQL_ROOT_ARGS="-uroot" bash tests/e2e.sh
+sudo MYSQL_ROOT_ARGS="-uroot" bash tests/e2e.sh                     # from this tree
+# or build a wheel, pip install it into /opt/unheardbell, then: sudo UHB_MODE=pip UHB_PIP_BIN=/opt/unheardbell/bin bash tests/e2e.sh
 ```
 
-CI runs both on Ubuntu 22.04 and 24.04.
+CI runs both, from source and from the wheel, on Ubuntu 22.04 and 24.04.
 
 ## AI-assisted contributions
 

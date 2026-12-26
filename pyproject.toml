@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unheardbell"
+version = "0.3.0"
+description = "Per-product backups and one-command restores for Linux servers, on an append-only restic store."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "Forex Robotics Co., Ltd." }]
+keywords = ["backup", "restore", "restic", "rest-server", "laravel", "disaster-recovery", "security"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Unix Shell",
+  "Topic :: System :: Archiving :: Backup",
+  "Topic :: System :: Systems Administration",
+  "Topic :: Security",
+]
+# No Python dependencies: the tool is bash. On the host it needs jq, rsync,
+# bzip2 and curl (installed by unheardbell-install-host); restic and
+# rest-server are downloaded and checked against pinned SHA-256 hashes.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ForexRobotics/unheardbell"
+Issues = "https://github.com/ForexRobotics/unheardbell/issues"
+Changelog = "https://github.com/ForexRobotics/unheardbell/blob/main/CHANGELOG.md"
+
+[project.scripts]
+unheardbell = "unheardbell.cli:main"
+unheardbell-install-host = "unheardbell.cli:install_host"
+unheardbell-setup-server = "unheardbell.cli:setup_server"
+unheardbell-add-host = "unheardbell.cli:add_host"
+unheardbell-prune = "unheardbell.cli:prune"
+
+[tool.setuptools]
+packages = ["unheardbell"]
+
+[tool.setuptools.package-data]
+unheardbell = [
+  "host/unheardbell",
+  "host/*.sh",
+  "host/systemd/*",
+  "host/products.d/*",
+  "server/*.sh",
+  "server/systemd/*",
+  "examples/*",
+]

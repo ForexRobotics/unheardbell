@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Forex Robotics Co., Ltd.
 # setup-backup-server.sh — バックアップの受け口（restic rest-server）を作る
 #
-#   sudo ./setup-backup-server.sh --nfs <NASのIP>:/volume1/unheardbell [--listen <TailscaleのIP>:8000]
+#   sudo unheardbell-setup-server --nfs <NASのIP>:/volume1/unheardbell [--listen <TailscaleのIP>:8000]
 #
 # ・データは NAS（Synology）の共有フォルダに NFS で置く。このマシンのディスクには置かない
 # ・NAS がマウントされていないときは rest-server を起動しない（ノートのディスクに書き込まないため）
@@ -39,6 +39,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 say() { printf '\n==> %s\n' "$*"; }
+# pip で入れたときは venv のコマンドへのリンク、git clone のときはファイルを置く
+place_cmd() { # <スクリプト> <コマンド名>
+  rm -f "/usr/local/sbin/$2"
+  if [[ -n ${UNHEARDBELL_PIP_BIN:-} && -x $UNHEARDBELL_PIP_BIN/$2 ]]; then
+    ln -s "$UNHEARDBELL_PIP_BIN/$2" "/usr/local/sbin/$2"
+  else
+    install -m 0755 "$1" "/usr/local/sbin/$2"
+  fi
+}
 die() { echo "ERROR: $*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die "sudo で実行してください"
 
@@ -116,12 +125,14 @@ DATA_DIR=$data_dir
 LISTEN=$listen
 EOF
 
+say "コマンドを /usr/local/sbin に配置（unheardbell-add-host・unheardbell-prune）"
+place_cmd "$HERE/unheardbell-prune.sh" unheardbell-prune
+place_cmd "$HERE/add-host.sh" unheardbell-add-host
+
 if [[ $SKIP_SYSTEMD != 1 ]]; then
   say "systemd サービス（rest-server）と整理用 timer"
   sed -e "s|@DATA_DIR@|$data_dir|g" -e "s|@LISTEN@|$listen|g" \
     "$HERE/systemd/unheardbell-rest-server.service.in" >/etc/systemd/system/unheardbell-rest-server.service
-  install -m 0755 "$HERE/unheardbell-prune.sh" /usr/local/sbin/unheardbell-prune
-  install -m 0755 "$HERE/add-host.sh" /usr/local/sbin/unheardbell-add-host
   sed -e "s|@DATA_DIR@|$data_dir|g" "$HERE/systemd/unheardbell-prune.service.in" >/etc/systemd/system/unheardbell-prune.service
   install -m 0644 "$HERE/systemd/unheardbell-prune.timer" /etc/systemd/system/
   systemctl daemon-reload
@@ -131,4 +142,4 @@ fi
 
 say "完了。待ち受け: http://$listen （Tailscale 内のみ）"
 echo "次に、バックアップするサーバを登録します:  sudo unheardbell-add-host <ホスト名>（例 web1）"
-[[ -n $nfs ]] || echo "注意: --nfs を付けていないので、データは $data_dir（このマシンのディスク）に置かれます"
+if [[ -z $nfs ]] && ! mountpoint -q "$data_dir"; then echo "注意: 保存先がマウントされていないので、データは $data_dir（このマシンのディスク）に置かれます"; fi

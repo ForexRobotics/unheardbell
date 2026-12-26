@@ -4,7 +4,8 @@
 
 [![CI](https://github.com/ForexRobotics/unheardbell/actions/workflows/ci.yml/badge.svg)](https://github.com/ForexRobotics/unheardbell/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![bash](https://img.shields.io/badge/bash-4.4%2B-blue.svg)](host/unheardbell)
+[![PyPI](https://img.shields.io/pypi/v/unheardbell.svg)](https://pypi.org/project/unheardbell/)
+[![bash](https://img.shields.io/badge/bash-4.4%2B-blue.svg)](unheardbell/host/unheardbell)
 
 **Per-product backups and one-command restores for Linux servers, on an append-only store.**
 
@@ -26,12 +27,22 @@ It can **back up** on a timer and, only when you explicitly ask with a matching 
 
 You need two kinds of machines: a **receiver** that holds the backups, and the **hosts** you back up. Keep the receiver off the public internet; the examples use [Tailscale](https://tailscale.com/).
 
+**Recommended — a venv in `/opt/unheardbell`** (the same on both kinds of machine):
+
+```bash
+sudo apt install -y python3-venv
+sudo python3 -m venv /opt/unheardbell
+sudo /opt/unheardbell/bin/pip install unheardbell
+```
+
+The package is the bash tool plus five commands: `unheardbell`, `unheardbell-install-host`, `unheardbell-setup-server`, `unheardbell-add-host` and `unheardbell-prune`. The setup commands link `/usr/local/sbin/unheardbell*` to the venv, so `sudo unheardbell …` works and an upgrade is one `pip install -U`.
+
+> **Note:** on Ubuntu 24.04 / Debian a plain `pip install unheardbell` is blocked by [PEP 668](https://peps.python.org/pep-0668/) (`externally-managed-environment`). Use the venv as above — don't use `--break-system-packages` on a server.
+
 **Receiver** (an always-on Linux box; the data can live on a NAS over NFS):
 
 ```bash
-git clone https://github.com/ForexRobotics/unheardbell
-cd unheardbell/server
-sudo ./setup-backup-server.sh --nfs <nas-ip>:/volume1/unheardbell   # omit --nfs to use local disk
+sudo /opt/unheardbell/bin/unheardbell-setup-server --nfs <nas-ip>:/volume1/unheardbell   # omit --nfs for local disk
 sudo unheardbell-add-host web1                                     # one per host
 sudo cat /etc/unheardbell-server/keys/web1.pass                    # store offline: no key, no restore
 ```
@@ -42,9 +53,7 @@ The receiver listens on its Tailscale IPv4 address, port 8000 (`--listen <ip>:80
 
 ```bash
 sudo tailscale up --advertise-tags=tag:backup-client --shields-up   # if you use Tailscale
-git clone https://github.com/ForexRobotics/unheardbell
-cd unheardbell/host
-sudo ./install-host.sh --bundle /tmp/web1.env \
+sudo /opt/unheardbell/bin/unheardbell-install-host --bundle /tmp/web1.env \
   --products "laravel-app system" --app-dir /var/www/app \
   --discord-webhook 'https://discord.com/api/webhooks/…' --run-now
 shred -u /tmp/web1.env
@@ -60,7 +69,26 @@ With Tailscale, limit backup clients to the receiver's port:
 ]
 ```
 
-**Requirements:** Linux with systemd and bash 4.4+. Tested on Ubuntu 22.04 and 24.04 (x86_64); the arm64 downloads are hash-checked too.
+**Upgrade** (keeps the config, the manifests and the data):
+
+```bash
+sudo /opt/unheardbell/bin/pip install -U unheardbell
+sudo /opt/unheardbell/bin/unheardbell-install-host    # on a host: refreshes restic, the timers and the links
+sudo /opt/unheardbell/bin/unheardbell-setup-server    # on the receiver
+```
+
+Moving from a copy installed from git (0.2.x) is the same: install the venv, then run the setup command once. It replaces the copied file with a link.
+
+**From source** (for development):
+
+```bash
+git clone https://github.com/ForexRobotics/unheardbell
+cd unheardbell
+sudo bash unheardbell/server/setup-backup-server.sh …   # receiver
+sudo bash unheardbell/host/install-host.sh …            # host
+```
+
+**Requirements:** Linux with systemd, bash 4.4+ and Python 3.10+ (used only for the commands' entry points). Tested on Ubuntu 22.04 and 24.04 (x86_64); the arm64 downloads are hash-checked too.
 
 - Hosts need `jq`, `rsync`, `bzip2` and `curl` (the installer adds them), plus the database tools for their products.
 - The receiver needs `apache2-utils`, and `nfs-common` for an NFS store.
@@ -70,8 +98,8 @@ With Tailscale, limit backup clients to the receiver's port:
 
 | Product | Manifest | Database | Restore |
 |---|---|---|---|
-| Laravel app | [`examples/laravel-app.conf`](examples/laravel-app.conf) | MySQL, MariaDB; PostgreSQL, SQLite *(not yet in CI)* | automatic, in maintenance mode |
-| Server config | [`host/products.d/system.conf`](host/products.d/system.conf) | — | preview only (`/etc`, cron, `/root`): copy back by hand |
+| Laravel app | [`unheardbell/examples/laravel-app.conf`](unheardbell/examples/laravel-app.conf) | MySQL, MariaDB; PostgreSQL, SQLite *(not yet in CI)* | automatic, in maintenance mode |
+| Server config | [`unheardbell/host/products.d/system.conf`](unheardbell/host/products.d/system.conf) | — | preview only (`/etc`, cron, `/root`): copy back by hand |
 
 Anything else is one manifest. See [Manifests](#manifests).
 

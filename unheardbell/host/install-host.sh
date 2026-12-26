@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Forex Robotics Co., Ltd.
 # install-host.sh — バックアップ対象のサーバに unheardbell を入れる
 #
-#   sudo ./install-host.sh --bundle ./web1.env [--discord-webhook URL] [--app-dir DIR] [--run-now]
+#   sudo unheardbell-install-host --bundle ./web1.env   （git clone なら sudo ./install-host.sh …） [--discord-webhook URL] [--app-dir DIR] [--run-now]
 #
 #   --bundle           受け口のサーバの unheardbell-add-host が作った接続情報（リポジトリ URL とパスワード）
 #   --discord-webhook  失敗時の通知先
@@ -70,7 +70,14 @@ install_restic
 
 # ---- 3. unheardbell 本体
 say "unheardbell を $BIN_DIR に配置"
-install -m 0755 "$HERE/unheardbell" "$BIN_DIR/unheardbell"
+if [[ -n ${UNHEARDBELL_PIP_BIN:-} && -x $UNHEARDBELL_PIP_BIN/unheardbell ]]; then
+  # pip で入れたときは、venv のコマンドへのリンクにする（pip install -U unheardbell だけで本体が新しくなる）
+  ln -sfn "$UNHEARDBELL_PIP_BIN/unheardbell" "$BIN_DIR/unheardbell"
+  echo "$BIN_DIR/unheardbell → $UNHEARDBELL_PIP_BIN/unheardbell"
+else
+  rm -f "$BIN_DIR/unheardbell"
+  install -m 0755 "$HERE/unheardbell" "$BIN_DIR/unheardbell"
+fi
 install -d -m 0700 "$CONF_DIR" "$CONF_DIR/products.d"
 install -d -m 0755 /var/lib/unheardbell /var/lib/unheardbell/status
 install -d -m 0700 /var/cache/unheardbell
