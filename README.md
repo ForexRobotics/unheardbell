@@ -127,14 +127,9 @@ unheardbell products                    # configured products
 
 ## How it works
 
-```
- host (web1, web2, …)                 receiver                          storage
- ───────────────────                 ────────                          ───────
- unheardbell run      ── network ─▶  rest-server                ── NFS ─▶  NAS share
-  (nightly timer)      (e.g.          --append-only                       (or local disk)
- unheardbell verify     Tailscale)    --private-repos
-  (weekly timer)                     unheardbell-prune (daily, local)
-```
+<p align="center">
+  <img src="docs/img/how-it-works.svg" alt="Hosts push encrypted backups to an append-only receiver, which stores them on a NAS over NFS; restores flow back after a preview." width="900">
+</p>
 
 - **Per-host repositories.** Each host has its own repository and encryption key, so a stolen host key opens only that host's backups.
 - **NFS stores.** If the store is an NFS share that maps every user to one account (`all_squash`), file modes can't be enforced. The mount therefore sits one level below a `root:restic 0750` directory, so only root and rest-server can reach it. The setup script refuses to finish if another user can get in.

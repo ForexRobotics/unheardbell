@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 500" width="900" height="500" role="img" aria-label="アンハードベルのしくみ">
+<title>アンハードベルのしくみ</title>
+<style>
+  svg { --bg:#ffffff; --fg:#1f2328; --mute:#59636e; --line:#d1d9e0; --card:#f6f8fa; --acc:#1f2328; --chip:#ffffff; }
+  @media (prefers-color-scheme: dark) {
+    svg { --bg:#0d1117; --fg:#e6edf3; --mute:#9198a1; --line:#3d444d; --card:#151b23; --acc:#e6edf3; --chip:#0d1117; }
+  }
+  text { font-family: -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", Meiryo, Helvetica, Arial, sans-serif; fill: var(--fg); }
+  .bg { fill: var(--bg); }
+  .col { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+  .chip { fill: var(--chip); stroke: var(--line); stroke-width: 1.2; }
+  .dash { fill: none; stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 5 5; }
+  .h { font-size: 13px; font-weight: 700; letter-spacing: .06em; fill: var(--mute); }
+  .t { font-size: 15px; font-weight: 700; }
+  .s { font-size: 12.5px; }
+  .m { font-size: 11.5px; fill: var(--mute); }
+  .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; font-weight: 600; }
+  .arr { stroke: var(--acc); stroke-width: 2; fill: none; }
+  .arrd { stroke: var(--mute); stroke-width: 2; fill: none; stroke-dasharray: 6 5; }
+  .head { fill: var(--acc); }
+  .headd { fill: var(--mute); }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="headd" d="M0,0 L10,5 L0,10 z"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="900" height="500" rx="12"/>
+
+<!-- control (optional) -->
+<rect class="dash" x="30" y="20" width="250" height="54" rx="10"/>
+<text class="s" x="155" y="44" text-anchor="middle" font-weight="700">kevward / FR Security Centre</text>
+<text class="m" x="155" y="62" text-anchor="middle">任意</text>
+<path class="arrd" d="M155,76 L155,116" marker-end="url(#d)"/>
+<text class="code" x="166" y="101" font-size="11.5">ssh-gate: backup.*</text>
+
+<!-- hosts -->
+<text class="h" x="30" y="112">サーバ</text>
+<rect class="col" x="42" y="132" width="250" height="250" rx="12" opacity=".6"/>
+<rect class="col" x="30" y="122" width="250" height="250" rx="12"/>
+<text class="t" x="50" y="150">web1</text>
+<text class="m" x="260" y="150" text-anchor="end">web2, …</text>
+<rect class="chip" x="46" y="164" width="218" height="54" rx="8"/>
+<text class="code" x="58" y="187">unheardbell run</text><text class="m" x="58" y="206">毎晩の timer</text>
+<rect class="chip" x="46" y="228" width="218" height="54" rx="8"/>
+<text class="s" x="58" y="251" font-weight="600">DB のダンプ＋ファイル</text><text class="m" x="58" y="270">製品ごとのマニフェスト</text>
+<rect class="chip" x="46" y="292" width="218" height="54" rx="8"/>
+<text class="code" x="58" y="315">unheardbell verify</text><text class="m" x="58" y="334">毎週の timer</text>
+
+<!-- receiver -->
+<text class="h" x="352" y="112">受け口</text>
+<rect class="col" x="352" y="122" width="250" height="260" rx="12"/>
+<text class="code" x="372" y="150" font-size="15">rest-server</text>
+<rect class="chip" x="368" y="164" width="218" height="54" rx="8"/>
+<text class="s" x="380" y="187" font-weight="600">追加のみ（append-only）</text><text class="m" x="380" y="206">サーバは足せるが、消せない</text>
+<rect class="chip" x="368" y="228" width="218" height="54" rx="8"/>
+<text class="s" x="380" y="251" font-weight="600">サーバごとのリポジトリ</text><text class="m" x="380" y="270">鍵もサーバごと</text>
+<rect class="chip" x="368" y="292" width="218" height="54" rx="8"/>
+<text class="code" x="380" y="315">unheardbell-prune</text><text class="m" x="380" y="334">毎日・受け口で整理</text>
+
+<!-- storage -->
+<text class="h" x="660" y="112">保存先</text>
+<rect class="col" x="660" y="122" width="210" height="186" rx="12"/>
+<text class="t" x="678" y="150">NAS の共有フォルダ</text>
+<text class="m" x="678" y="168">またはローカルのディスク</text>
+<rect class="chip" x="674" y="228" width="182" height="54" rx="8"/>
+<text class="s" x="686" y="251" font-weight="600">保存先のスナップショット</text><text class="m" x="686" y="270">NAS の Btrfs など</text>
+<path class="arrd" d="M765,310 L765,334" marker-end="url(#d)"/>
+<rect class="dash" x="660" y="338" width="210" height="54" rx="10"/>
+<text class="s" x="678" y="361" font-weight="600">別の拠点へのコピー</text><text class="m" x="678" y="380">拠点ごと失ったとき用</text>
+
+<!-- arrows hosts <-> receiver -->
+<path class="arr" d="M282,186 L348,186" marker-end="url(#a)"/>
+<path class="arrd" d="M350,316 L284,316" marker-end="url(#d)"/>
+<!-- receiver -> storage -->
+<path class="arr" d="M604,200 L656,200" marker-end="url(#a)"/>
+<text class="code" x="626" y="190" text-anchor="middle">NFS</text>
+
+<!-- arrow labels below the columns -->
+<g>
+  <path class="arr" d="M40,421 L68,421" marker-end="url(#a)"/>
+  <text class="s" x="78" y="425" font-weight="600">バックアップ（暗号化）</text>
+  <text class="m" x="78" y="442">Tailscale などの閉じたネットワーク</text>
+  <path class="arrd" d="M352,421 L380,421" marker-end="url(#d)"/>
+  <text class="s" x="390" y="425" font-weight="600">復旧：プレビュー → 適用</text>
+  <text class="m" x="390" y="442">計画のハッシュが一致したときだけ</text>
+</g>
+<line x1="30" y1="460" x2="870" y2="460" stroke="var(--line)" stroke-width="1"/>
+<text class="m" x="30" y="482">1 台の鍵が盗まれても、開けるのはそのサーバの分だけ。消すこともできません。</text>
+</svg>

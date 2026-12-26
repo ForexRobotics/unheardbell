@@ -148,14 +148,9 @@ unheardbell products                    # 登録している製品
 
 ## しくみ
 
-```
- サーバ（web1, web2, …）              受け口                           保存先
- ─────────────────────              ──────                           ──────
- unheardbell run      ── ネット ─▶   rest-server               ── NFS ─▶  NAS の共有フォルダ
-  （毎晩の timer）     （Tailscale    --append-only                       （またはローカルのディスク）
- unheardbell verify     など）       --private-repos
-  （毎週の timer）                   unheardbell-prune（毎日・ローカル）
-```
+<p align="center">
+  <img src="docs/img/how-it-works.ja.svg" alt="サーバは暗号化したバックアップを追加のみの受け口に送り、受け口は NFS で NAS に保存する。復旧はプレビューのあとに受け口から戻す。" width="900">
+</p>
 
 - **サーバごとのリポジトリ**：サーバごとに別のリポジトリと暗号化の鍵を持ちます。1 台の鍵が盗まれても、開けるのはそのサーバの分だけです。
 - **NFS の保存先**：全ユーザーを 1 つのアカウントにまとめる NFS（all_squash）では、ファイルの権限が効きません。
