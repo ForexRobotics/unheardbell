@@ -94,7 +94,8 @@ parent=$(dirname "$data_dir")
 [[ $parent != / && $parent != /srv ]] || die "--data-dir は /srv/unheardbell/store のように、専用のディレクトリの下にしてください"
 install -d -o root -g restic -m 0750 "$parent"
 chown root:restic "$parent"; chmod 0750 "$parent"
-install -d -m 0755 "$data_dir"
+# マウント済みの NFS 上では chmod が効かず install -d が失敗するので、無いときだけ作る（2 回目の実行・移行のため）
+[[ -d $data_dir ]] || install -d -m 0755 "$data_dir"
 
 if [[ -n $nfs ]]; then
   say "NAS をマウント（$nfs → $data_dir）"

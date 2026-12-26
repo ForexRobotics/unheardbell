@@ -41,6 +41,19 @@ sleep 1
 runuser -u nobody -- test -x "$DATA_DIR" && fail "nobody can enter the store"
 ok "receiver set up, store hidden from other users"
 
+# Running setup again must work on a store mounted over NFS, where all_squash refuses chmod.
+# A stand-in `install` refuses to set the mode of the store, as the NAS does.
+mkdir -p /tmp/e2e-shim
+cat >/tmp/e2e-shim/install <<SHIM
+#!/bin/bash
+for a in "\$@"; do [[ \$a == "$DATA_DIR" ]] && { echo "install: cannot change permissions of '\$a': Operation not permitted" >&2; exit 1; }; done
+exec /usr/bin/install "\$@"
+SHIM
+chmod 0755 /tmp/e2e-shim/install
+PATH=/tmp/e2e-shim:$PATH "${SETUP[@]}" --listen "$LISTEN" >/tmp/e2e-setup2.log 2>&1 \
+  || { cat /tmp/e2e-setup2.log >&2; fail "setup must run again on a store that refuses chmod"; }
+ok "setup runs again on a mounted store"
+
 "${ADDHOST[@]}" web1 >/dev/null
 pkill -HUP -x rest-server; sleep 1
 ok "host registered"

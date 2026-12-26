@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (2026-12)
+
+- `unheardbell-setup-server` can be run again on a receiver whose store is already mounted over NFS. 0.3.0 stopped with "cannot change permissions" at `/srv/unheardbell/store`, because `all_squash` refuses chmod; nothing had been changed at that point.
+
 ## 0.3.0 — on PyPI (2026-12)
 
 - Install and upgrade with pip: `sudo python3 -m venv /opt/unheardbell && sudo /opt/unheardbell/bin/pip install unheardbell`, then `pip install -U unheardbell`.
